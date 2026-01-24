@@ -11,4 +11,6 @@ Various confguratin files either push/mounted to a target file inside containers
 
 4. pg/postgresql.conf           -   PostgreSql
 
+5. polaris                      -   Polaris Catalog helper/bootstrap scripts
+
 

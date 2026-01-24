@@ -1,108 +1,295 @@
-## Using Pyflink UDF to calculate embedding vectors on inbound tables via Flink CDC
+# An Pratical Example "How to" Source data from a Postgres, Push it into Apache Fluss with Iceberg based Lakehouse tier'd onto S3.
+
+## Blog Overview
+
+So this blog is a continuation from the previous. As such, it's going to be shorter...
+
+We previously we used Apache Paimon as our Open Table Format, for which we then used local file system or MinIO/S3 Object store for storage. For both the above storage options we had catalog options of either local file system or JDBC (with a PostgreSQL datastore for persistance).
 
 
-Blog Overview / PLAN
+This time round, we're deploying a similar stack, but based on Apache Iceberg.
 
-Write workable demo's with the required docker-compose and Dockerfiles and all required builds and Flink SQL showing
+The Filesystem based lab can be found in the `devlab0` subdirectory structure.
 
-1. ShadowTraffic -> PostgreSQL  (2 Tables, accountHolder and transactions), at this stage we excluding the Array[Float column] as computed by the included PyFlink embedding UDF.
+**NOTES:** As per previous, for using local File System during testing as lakehouse storage, Dual mount your ./tmp/paimon in container to say ./data/paimon: locally, This needs to be done in BOTH the Flink containers (Jobmanager, TaskManager) and the Fluss Incubating containers (coordinator-server and tablet-servers).
 
-2. PostgreSQL -> CDC -> Flink
-
-3. Flink ->Fluss
-
-4. Enable Lakehouse
-   1. Fluss -> Iceberg on FS with JDBC catalog
-   2. Fluss -> Iceberg on FS with Polaris/REST catalog
-   3. Fluss -> Iceberg on MinIO/S3 with JDBC catalog
-   4. Fluss -> Iceberg on MinIO/S3 with Polaris/REST catalog
-
-All Filesystem based options will be located in the `devlab0` subdirectory structure.
-
-All MinIO/S3 based options will be located in the `devlab1` subdirectory structure.
+The MinIO/S3 based lab can befound in the `devlab1` subdirectory structure.
 
 
+## Building
 
-So, the original idea, generate data, do embedding using Pyflink, store into a lakehouse, simple.
+Below is the Dockerfile's for our main 2 container images, namely the Apache Flink and Apache Fluss (incubating).
 
-Well mission accomplished, even if we did changed some of the original outputs, will see if i can circle back on the next demo/blog... ye, there is another one already drawn out, started.
+These two containers can be built by changing into <Project root>/infrastructure and executing `make build` or by
 
-Our little project, create accountHolder records (that defines a person, family at an address) and then financial transactions (well who can life without spending money) modeled as a outbound and inbound event, very real world.
+- cd infrastructure/flink_base
+  - make pull
+  - make build
 
-These are all inserted into a PostgreSQL database/tables.
+- cd infrastructure/flink
+  - make pull
+  - make build
 
-We then utilize Apache Flink CDC to consume these into trancient tables inside Apache Flink (we're using Generic in memory catalog).
+- cd infrastructure/fluss
+  - make pull
+  - make build
 
-Next up, we need to do the embedding calculation, this is done using two Pyflink User Defined functions (UDF), (See: `<Project root/devlab#/pyflink/udfs/`).
 
-These are called as per below, as inline function calls, returning the embedding vector that is inserted into our lakehouse, based on Apache Paimon.
+### Apache Fluss (Incubating) Dockerfile - JAR's
 
-```sql
-Insert into fluss_catalog.finflow.<target table>
-select (
-        fields
-    , ...
-    , ...
-    ,generate_<function>_embedding(
-            fields
-        , ...
-        , ...
-    ) AS embedding_vector
-    ,384                    AS embedding_dimensions
-    ,CURRENT_TIMESTAMP      AS embedding_timestamp
-    ,created_at
-) 
-from c_cdcsource.demog.<source table>;~
+If you read the previous blog you will see as a start the Apache Fluss one has grown, sigificantly as we now need to include MinIO/S3 endpoint and credentials for Apache Iceberg.
+
+```bash
+FROM apache/fluss:0.8.0-incubating
+SHELL ["/bin/bash", "-c"]
+
+ENV FLUSS_HOME=/opt/fluss
+ENV HADOOP_CONF_DIR=/opt/fluss/conf
+
+# Required for Iceberg / JDBC catalog
+# See Option 2, https://fluss.apache.org/docs/next/streaming-lakehouse/integrate-data-lakes/iceberg/#2-custom-catalog-implementations
+# Required for Iceberg: https://fluss.apache.org/docs/next/streaming-lakehouse/integrate-data-lakes/iceberg/#configure-iceberg-in-cluster-configurations
+
+# 1. Iceberg / JDBC catalog
+RUN mkdir -p /opt/fluss/plugins/iceberg
+COPY stage/postgresql-42.7.6.jar            ${FLUSS_HOME}/plugins/iceberg
+
+COPY stage/hadoop-apache-3.3.5-2.jar        ${FLUSS_HOME}/plugins/iceberg
+COPY stage/iceberg-core-1.9.1.jar           ${FLUSS_HOME}/plugins/iceberg
+
+# 1a. Add Iceberg AWS S3 FileIO support - CRITICAL FOR S3FileIO
+COPY stage/aws-java-sdk-bundle-1.12.262.jar ${FLUSS_HOME}/plugins/iceberg
+COPY stage/hadoop-shaded-guava-1.1.1.jar    ${FLUSS_HOME}/plugins/iceberg
+
+
+# 2. Fluss -> S3 Lakehouse tiering
+RUN mv ${FLUSS_HOME}/plugins/s3/fluss-fs-s3-0.8.0-incubating.jar  ${FLUSS_HOME}/lib
+RUN rm -rf ${FLUSS_HOME}/plugins/s3
+
+# 3. Add Hadoop S3A Configuration for MinIO
+RUN mkdir -p ${FLUSS_HOME}/conf && \
+    cat > ${FLUSS_HOME}/conf/core-site.xml <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <property>
+        <name>fs.s3a.endpoint</name>
+        <value>http://minio:9000</value>
+    </property>
+    <property>
+        <name>fs.s3a.access.key</name>
+        <value>mnadmin</value>
+    </property>
+    <property>
+        <name>fs.s3a.secret.key</name>
+        <value>mnpassword</value>
+    </property>
+    <property>
+        <name>fs.s3a.path.style.access</name>
+        <value>true</value>
+    </property>
+    <property>
+        <name>fs.s3a.connection.ssl.enabled</name>
+        <value>false</value>
+    </property>
+    <property>
+        <name>fs.s3a.impl</name>
+        <value>org.apache.hadoop.fs.s3a.S3AFileSystem</value>
+    </property>
+    <property>
+        <name>fs.s3a.aws.credentials.provider</name>
+        <value>org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider</value>
+    </property>
+</configuration>
+EOF
+
+# 4. Lets make sure with our copying of JARs that all is owned by the right user/group.
+RUN chown -R fluss:fluss ${FLUSS_HOME}
 ```
 
-**FOR NOW THE ABOVE:
-**    
-    GENERATE_<>_EMBEDDING(
-        fields
-        ...
-    )
-is not part of the Select statment and insert statement as Apache Fluss () cannot accept array[Float] or array[double]
+### Apache Flink Dockerfile - JAR's
+
+Something to notice, I build my Flink container in 2 steps, first we have `flink_base` where I add generic OS settings and add the Python library stack as required for the PyFlink UDF. 
+
+The second phase is then adding the libraries for the Open Table Format and the desired storage layer and catalog configurations.
+The below is the second phase:
+
+```bash
+FROM georgelza/apacheflink-base-1.20.2-scala_2.12-java17:1.0.0
+SHELL ["/bin/bash", "-c"]
+
+# 2. Environment Variables 
+ENV PYTHON_HOME=/usr/bin/python3.10
+ENV PATH=$PATH:$PYTHON_HOME
+ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64
+ENV FLINK_HOME=/opt/flink
+ENV HIVE_HOME=${FLINK_HOME}/conf/
+ENV HADOOP_CONF_DIR=${FLINK_HOME}/conf/
+ENV FLINK_VERSION_SHORT=1.20
+ENV FLINK_VERSION_FULL=1.20.2
+ENV PAIMON_VERSION=1.3.1
+ENV ICEBERG_VERSION=1.9.1
+ENV LANCE_VERSION=0.0.1
+ENV POSTGRESQL_CONNECTOR=42.7.6
+ENV FLINK_CDC=3.5.0
+ENV FLUSS=0.8.0
+ENV HADOOP_VERSION=3.3.4
+
+# 5. Directory Structure 
+RUN mkdir -p /opt/flink/conf/ && \
+    mkdir -p /opt/flink/checkpoints && \
+    mkdir -p /opt/flink/rocksdb && \
+    mkdir -p /opt/flink/lib
+
+# 6.  
+RUN echo "-> Install JARs: S3 Plugin (Internal Flink System)" && \
+    mkdir -p ./plugins/s3-fs-hadoop && \
+    mv /opt/flink/opt/flink-s3-fs-hadoop-${FLINK_VERSION_FULL}.jar ./plugins/s3-fs-hadoop/
+
+# 7. Install JARs: Connectors & Hadoop 
+RUN echo "-> Install JARs: Postgres Driver and Flink CDC Postgres connector" 
+COPY stage/flink-sql-connector-postgres-cdc-${FLINK_CDC}.jar            ${FLINK_HOME}/lib/
+COPY stage/postgresql-${POSTGRESQL_CONNECTOR}.jar                       ${FLINK_HOME}/lib/
+
+# 8.
+RUN echo "-> Install JARs: Generic Flink" 
+COPY stage/flink-sql-parquet-${FLINK_VERSION_FULL}.jar                  ${FLINK_HOME}/lib/
+COPY stage/flink-python-${FLINK_VERSION_FULL}.jar                       ${FLINK_HOME}/lib/
+
+# Jars that make the world go round, if you exclude them then most things Flink, Flink CDC, PyFlink etc simply does not work.
+# 9.
+RUN echo "-> Install JARs: Generic Hadoop" 
+COPY stage/commons-configuration2-2.1.1.jar                             ${FLINK_HOME}/lib/
+COPY stage/commons-logging-1.1.3.jar                                    ${FLINK_HOME}/lib/
+COPY stage/hadoop-shaded-guava-1.1.1.jar                                ${FLINK_HOME}/lib/
+COPY stage/stax2-api-4.2.1.jar                                          ${FLINK_HOME}/lib/
+COPY stage/woodstox-core-5.3.0.jar                                      ${FLINK_HOME}/lib/
+COPY stage/aws-java-sdk-bundle-1.12.262.jar                             ${FLINK_HOME}/lib/
+COPY stage/hadoop-apache-3.3.5.jar                                      ${FLINK_HOME}/lib/
+
+# 10.
+RUN echo "-> Install JARs: Dependencies for Fluss" 
+COPY stage/fluss-flink-${FLINK_VERSION_SHORT}-${FLUSS}-incubating.jar   ${FLINK_HOME}/lib/
+COPY stage/fluss-flink-tiering-${FLUSS}-incubating.jar                  ${FLINK_HOME}/lib/
+COPY stage/fluss-fs-s3-${FLUSS}-incubating.jar                          ${FLINK_HOME}/lib/
+# Lakehouse options Libraries
+COPY stage/fluss-lake-iceberg-${FLUSS}-incubating.jar                   ${FLINK_HOME}/lib/
 
 
-**Previous blog** As background context.
-
-BLOG: [Using Pyflink UDF to calculate embedding vectors on inbound tables via Flink CDC](https://medium.com/@georgelza/using-pyflink-udf-to-calculate-embedding-vectors-on-inbound-tables-via-flink-f77ce605a429)
-
-GIT REPO: [PyFlink_Embedder](https://github.com/georgelza/PyFlink_Embedder.git)
-
-
-## Overview
-
-The stack allows for the Lakehouse tables to either be created on S3 Object storage hosted on MinIO container or on the local file system `<Project root/devlab/data/flink/paimon/`.
+# 11. S3 FileIO
+# https://fluss.apache.org/docs/streaming-lakehouse/integrate-data-lakes/iceberg/#5-iceberg-fileio-dependencies
+RUN echo "-> Install JARs: Dependencies for Iceberg FileIO" 
+COPY stage/iceberg-aws-1.9.1.jar                                        ${FLINK_HOME}/lib/
+COPY stage/iceberg-aws-bundle-1.9.1.jar                                 ${FLINK_HOME}/lib/
+COPY stage/failsafe-3.3.2.jar                                           ${FLINK_HOME}/lib/
 
 
+# Using single Image for both the Fluss/Flink to FS (devlab0) and Fluss/Flink to MinIO/S3 (devlab1) examples.
+# 12. Hadoop Configuration for S3A (MinIO)
+RUN echo "--> Create Hadoop Configuration" && \
+    cat > ${FLINK_HOME}/conf/core-site.xml <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <property>
+        <name>fs.s3a.endpoint</name>
+        <value>http://minio:9000</value>
+    </property>
+    <property>
+        <name>fs.s3a.access.key</name>
+        <value>mnadmin</value>
+    </property>
+    <property>
+        <name>fs.s3a.secret.key</name>
+        <value>mnpassword</value>
+    </property>
+    <property>
+        <name>fs.s3a.path.style.access</name>
+        <value>true</value>
+    </property>
+    <property>
+        <name>fs.s3a.connection.ssl.enabled</name>
+        <value>false</value>
+    </property>
+    <property>
+        <name>fs.s3a.impl</name>
+        <value>org.apache.hadoop.fs.s3a.S3AFileSystem</value>
+    </property>
+    <property>
+        <name>fs.s3a.aws.credentials.provider</name>
+        <value>org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider</value>
+    </property>
+</configuration>
+EOF
 
-## Deployment
+RUN echo "--> Set Ownerships of /opt/flink" && \
+    chown -R flink:flink $FLINK_HOME 
+
+USER flink:flink
+CMD ./bin/start-cluster.sh && sleep infinity
+```
+
+## Running Labs
+
+Once we have these 2 containers build we can run the 2 labs, as contained in `devlab0` and `devlab1`.
+
+The biggest difference now being the `coordinator` and `tablet-server` configurations as per the `docker-compose.yaml` and the configuration of our Apache Flink tiering job. see `devlab#/Makefil`e for these, at the end of the file... ;)
+
+Both labs can be found in `<Project root>/devlab0` or `<Project root>/devlab1`
+
+- `make run`
+
+- `make deploy`
+
+- `make ahs` or `make txns`
+
+- `make tier`
 
 
+### Tiering Jobs
 
-**NOTE:** For the above deploy I ran into an interesting situation. As you will notice the `PostgreSQL` source table is created in the `c_cdcsource` catalog. Now that catalog is of type `generic in memory` as per **Apache Flink**. So whats so special about that, well, it’s session scoped, **ONLY**. This means whatever you create in the catalog is only available/visible for that session, during that session. 
+- devlab0
+  
+```yaml
+tier:
+	@echo "-- Submitting Iceberg Tiering Job... JDBC Catalog"
+	docker compose exec --interactive --tty jobmanager \
+		/opt/flink/bin/flink run \
+			-Dpipeline.name="My Fluss Tiering Service, output to Iceberg, JDBC Catalog" \
+			-Dparallelism.default=2 \
+			/opt/flink/lib/fluss-flink-tiering-0.8.0-incubating.jar \
+			--fluss.bootstrap.servers coordinator-server:9123 \
+			--datalake.format iceberg \
+			--datalake.iceberg.catalog-impl org.apache.fluss.lake.iceberg.shaded.org.apache.iceberg.jdbc.JdbcCatalog \
+			--datalake.iceberg.uri jdbc:postgresql://postgrescat:5432/catalogs?currentSchema=iceberg_jdbc \
+			--datalake.iceberg.jdbc.user dbadmin \
+			--datalake.iceberg.jdbc.password dbpassword \
+			--datalake.iceberg.jdbc.driver org.postgresql.Driver \
+			--datalake.iceberg.warehouse /tmp/iceberg 
+```
+- devlab1
+  
+```yaml
+tier:
+	@echo "-- Submitting Iceberg Tiering Job... JDBC Catalog"
+	docker compose exec --interactive --tty jobmanager \
+		/opt/flink/bin/flink run \
+			-Dpipeline.name="My Fluss Tiering Service, output to Iceberg, JDBC Catalog" \
+			-Dparallelism.default=2 \
+			/opt/flink/lib/fluss-flink-tiering-0.8.0-incubating.jar \
+			--fluss.bootstrap.servers coordinator-server:9123 \
+			--datalake.format iceberg \
+			--datalake.iceberg.catalog-impl org.apache.fluss.lake.iceberg.shaded.org.apache.iceberg.jdbc.JdbcCatalog \
+			--datalake.iceberg.uri jdbc:postgresql://postgrescat:5432/catalogs?currentSchema=iceberg_jdbc \
+			--datalake.iceberg.jdbc.user dbadmin \
+			--datalake.iceberg.jdbc.password dbpassword \
+			--datalake.iceberg.jdbc.driver org.postgresql.Driver \
+          	--datalake.iceberg.warehouse s3a://${MINIO_BUCKET}/iceberg
+```
 
-Ok. Now this means when we create the catalog, the source `PostgreSQL` reference, the UDF referencing the source table, well, they all have to be done in one session. So… how did we get around this, why is this a issue. Well we still want to compartmentalise our code, as in keep the catalog create in the catalog script, the CDC source table creates in their script and then the UDF separate as well as its registration. 
+**Previous Blog** As background context.
 
-Code duplication is also note a great idea, we want to re-use these bits.
+BLOG: [An Practical “How to” build a PostgresSQL -> Apache Fluss with Apache Paimon based Lakehouse streaming solution](https://medium.com/@georgelza/an-practical-how-to-build-a-postgressql-apache-fluss-with-apache-paimon-based-lakehouse-b3e14a7e0c52)
 
-So at this point, I’m going to say, look at our `Makefile`, at the deploy: and deploy-fs: sections, and how they call `master:` or `master-fs:`, and how we use the “>” operator to build a `master.sql` or `master-fs.sql` script, which we then execute in `deploy:` or `deploy-fs:`. 
-
-There is still room for improvement here, but for now this worked.
-
-
-
-
-
-- Generate data,
-
-  - Execute our `Shadowtraffic` based data generator to create our data products for #1 AccountHolders, #2 Financial Transactions tables.
-    This will Ooutput into two PostgreSQL Tables provided by our `postgrescdc` docker-compose service.
-    The data generation is run by executing `<Project Root>/shadowtraffic/run_pg1.sh`.
-    If you want to increase the data generate rate execute `<Project Root>/shadowtraffic/run_pg2.sh`.
-
-
+GIT REPO: [PyFlink-Embedding-fluss-paimon](https://github.com/georgelza/PyFlink-Embedding-fluss-paimon.git)
 
 
 ## Regarding our Stack
@@ -113,14 +300,24 @@ The following stack is deployed using one of the provided  `<Project Root>/devla
 
 - [Apache Flink CDC 3.5.0](https://nightlies.apache.org/flink/flink-cdc-docs-release-3.5/)
 
-- [Apache Paimon 1.3.1.](https://paimon.apache.org)
+- [Apache Iceberg 1.9.1.](https://iceberg.apache.org)
 
-- [PostgreSQL 12](https://www.postgresql.org)
+- [PostgreSQL 15](https://www.postgresql.org)
 
 - [MinIO](https://www.min.io) - Project has gone into Maintenance mode... 
 
 - [ShadowTraffic](https://shadowtraffic.io)
 
+
+## Summary
+
+So, we now have a working example where by we insert 2 data products into PostgreSQL tables. We then utilise Apache Flink CDC to source those records into transient Apache Flink Tables. 
+
+From here we then insert those records into Apache Fluss. 
+
+Lastly we have Apache Fluss lakehouse tiering configured enabling us to either tier the data into Iceberg configured onto local filesystem or onto a MinIO/S3 based object store. 
+
+Oh, and we have both an Iceberg JDBC Catalog definded, itself configured with PostgreSQL for persistance.
 
 
 
@@ -135,6 +332,7 @@ Thanks for following. Till next time.
 <img src="blog-doc/diagrams/rabbithole.jpg" alt="Our Build" width="600">
 
 And like that we’re done with our little trip down another Rabbit Hole.
+
 
 ## ABOUT ME
 

@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := help
 
 FLINK_VERSION_FULL=1.20.2
+FLUSS_VERSION_FULL=0.8.0
 PLATFORM=arm64v8
 #PLATFORM=flink
 
@@ -20,18 +21,15 @@ help:
 .PHONY: help
 
 
-pull_all: flink datastores
+pull_all: flink fluss datastores
 	@echo "✅ All source images pulled successfully"
 .PHONY: pull
-
 
 flink:
 	docker pull arm64v8/flink:${FLINK_VERSION_FULL}-scala_2.12-java17
 
-polaris:
-	docker pull apache/polaris:latest
-	docker pull alpine/curl:latest
-	docker pull apache/polaris-admin-tool:latest
+fluss:
+	docker pull apache/fluss:${FLUSS_VERSION_FULL}-incubating
 
 datastores:
 	docker pull postgres:15
@@ -46,5 +44,6 @@ build: pull_all
 	@echo "🔨 Building all Docker images..."
 	@cd flink-base && make build
 	@cd flink && make pull && make build
+	@cd fluss && make pull && make build
 	@echo "✅ All images built successfully"
 .PHONY: build

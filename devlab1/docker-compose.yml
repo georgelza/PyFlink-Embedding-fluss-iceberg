@@ -15,7 +15,6 @@ configs:
   postgres_hba:
     file: conf/pg/pg_hba.conf
 
-
 services:
   ################################################################################
   # begin Flink cluster
@@ -23,7 +22,7 @@ services:
   # Lots of Jar's added to the base image, Fluss, JDBC, PostgreSQL, Paimon, S3
   ################################################################################
   jobmanager:
-    image: ${REPO_NAME}/apacheflink-1.20.2-scala_2.12-java17:1.0.4
+    image: ${REPO_NAME}/apacheflink-1.20.2-scala_2.12-java17:1.0.5
     hostname: jobmanager
     container_name: jobmanager
     ports:
@@ -43,12 +42,13 @@ services:
       - AWS_DEFAULT_REGION=${AWS_REGION}
 
     volumes:
-      - flink_flows:/creFlinkFlows
-      - flink_pyflink:/pyflink
-
-      - flink_logs:/opt/flink/log
-      - flink_checkpoints:/opt/flink/checkpoints
-      - flink_rocksdb:/opt/flink/rocksdb
+      - ./creFlinkFlows:/creFlinkFlows
+      - ./pyflink:/pyflink
+      
+      - ./data/flink/logs:/opt/flink/log
+      - ./data/flink/checkpoints:/opt/flink/checkpoints
+      - ./data/flink/rocksdb:/opt/flink/rocksdb
+      - ./data/flink/catalogs:/opt/flink/conf/catalogs
     configs:
       - source: flink-conf
         target: /opt/flink/conf/config.yaml
@@ -61,7 +61,7 @@ services:
     command: jobmanager
 
   taskmanager:
-    image: ${REPO_NAME}/apacheflink-1.20.2-scala_2.12-java17:1.0.4
+    image: ${REPO_NAME}/apacheflink-1.20.2-scala_2.12-java17:1.0.5
     depends_on:
       - jobmanager
     deploy:
@@ -70,7 +70,6 @@ services:
           limits:
             memory: 12G  # Ensure this is higher than taskmanager.memory.process.size
                          # Also make sure this aligns with the config file value specified for the taskmanager => memory.process.size: 12gb 
-
     environment:
       - ENV_ROOTLOG_LEVEL=INFO
       - ENV_FLINKLOG_LEVEL=INFO
@@ -82,10 +81,11 @@ services:
     volumes:
       - ./creFlinkFlows:/creFlinkFlows
       - ./pyflink:/pyflink
-      
+
       - ./data/flink/logs:/opt/flink/log
       - ./data/flink/checkpoints:/opt/flink/checkpoints
       - ./data/flink/rocksdb:/opt/flink/rocksdb
+      - ./data/flink/catalogs:/opt/flink/conf/catalogs
     configs:
       - source: flink-conf
         target: /opt/flink/conf/config.yaml
@@ -97,29 +97,28 @@ services:
         target: /opt/flink/conf/log4j-session.properties
     command: taskmanager
 
-
   ################################################################################
   # Will act as a destination store from where we will CDC our data to be embedded
   ################################################################################
   postgrescdc:
     image: postgres:15
-    hostname: ${POSTGRES_CDC_HOST}
-    container_name: ${POSTGRES_CDC_HOST}
+    hostname: postgrescdc
+    container_name: postgrescdc
     restart: unless-stopped
     ports:
-      - ${POSTGRES_CDC_PORT}:5432
+      - 5432:5432
     environment:
-      - POSTGRES_DB=${POSTGRES_CDC_DB}
-      - POSTGRES_USER=${POSTGRES_CDC_USER}
-      - POSTGRES_PASSWORD=${POSTGRES_CDC_PASSWORD}
+      - POSTGRES_DB=demog
+      - POSTGRES_USER=dbadmin
+      - POSTGRES_PASSWORD=dbpassword
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_CDC_USER} -d ${POSTGRES_CDC_DB}"]
+      test: ["CMD-SHELL", "pg_isready -U dbadmin -d demog"]
       interval: 10s
       timeout: 5s
       retries: 5    
     volumes:
-      - ./data/${POSTGRES_CDC_HOST}:/var/lib/postgresql/data
-      - ./sql/${POSTGRES_CDC_HOST}:/docker-entrypoint-initdb.d
+      - ./data/postgrescdc:/var/lib/postgresql/data
+      - ./sql/postgrescdc:/docker-entrypoint-initdb.d
     configs:
       - source: postgres_conf
         target: /etc/postgresql/postgresql.conf
@@ -127,52 +126,93 @@ services:
         target: /etc/postgresql/data/pg_hba.conf
     command: -c config_file=/etc/postgresql/postgresql.conf
 
+  postgrescat:
+    image: postgres:15
+    hostname: postgrescat
+    container_name: postgrescat
+    depends_on:
+      - zookeeper
+    restart: unless-stopped
+    ports:
+      - 5433:5432
+    environment:
+      - POSTGRES_DB=catalogs
+      - POSTGRES_USER=dbadmin
+      - POSTGRES_PASSWORD=dbpassword
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dbadmin -d catalogs"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    volumes:
+      - ./data/postgrescat:/var/lib/postgresql/data
+      - ./sql/postgrescat:/docker-entrypoint-initdb.d
+    configs:
+      - source: postgres_conf
+        target: /etc/postgresql/postgresql.conf
+      - source: postgres_hba
+        target: /etc/postgresql/data/pg_hba.conf
+    command: -c config_file=/etc/postgresql/postgresql.conf
+      
   ################################################################################
   # Begin Fluss cluster
   ################################################################################
   coordinator-server:
-    image: apache/fluss:0.8.0-incubating
-#    image: ${REPO_NAME}/fluss_0.8.0-incubating:1.0.0
+    image: georgelza/fluss_0.8.0-incubating:1.0.1
     hostname: coordinator-server
     container_name: coordinator-server
     depends_on:
-      - postgrescat
-      - zookeeper
+      postgrescat:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      zookeeper:
+        condition: service_started    
     environment:
       - |
         FLUSS_PROPERTIES=
-          zookeeper.address                             : zookeeper:2181
           bind.listeners                                : INTERNAL://coordinator-server:9124, CLIENT://coordinator-server:9123
           advertised.listeners                          : INTERNAL://coordinator-server:9124, CLIENT://coordinator-server:9123
+          zookeeper.address                             : zookeeper:2181
           internal.listener.name                        : INTERNAL
-          
-          data.dir                                      : /fluss/local-data
-          remote.data.dir                               : /fluss/remote-data
-          
-          # Lakehouse store and catalog both on FS
+
+          data.dir                                      : /tmp/local-data
+          remote.data.dir                               : /tmp/remote-data
+
+          # Lakehouse store on FS and catalog in JDBC
           datalake.enabled                              : true
-          datalake.format                               : paimon
-          datalake.paimon.warehouse                     : /paimon
+          datalake.format                               : iceberg
+          datalake.iceberg.warehouse                    : s3a://${MINIO_BUCKET}/iceberg
+          datalake.iceberg.table-default.file.format    : parquet
 
-          # FS Based Catalogs
-          datalake.paimon.metastore                     : filesystem
-
+          # JDBC Catalog
+          datalake.iceberg.catalog-impl                 : org.apache.fluss.lake.iceberg.shaded.org.apache.iceberg.jdbc.JdbcCatalog
+          datalake.iceberg.uri                          : jdbc:postgresql://postgrescat:5432/catalogs?currentSchema=iceberg_jdbc
+          datalake.iceberg.jdbc.user                    : dbadmin
+          datalake.iceberg.jdbc.password                : dbpassword
+          datalake.iceberg.jdbc.driver                  : org.postgresql.Driver
 
     ports:
       - "9123:9123"
     volumes:
-      - ./data/fluss/cs/local-data:/fluss/local-data
-      - ./data/fluss/cs/remote-data:/fluss/remote-data
+      # NOTE: these directories inside the containers (coordinator and tablet-servers-*) cannot be specified i.e.
+      # /fluss/local-data or
+      # /fluss/remote_data or
+      # /iceberg, 
+      # they all need to be configured under /tmp. 
+      - ./data/fluss/cs/local-data:/tmp/local-data
+      - ./data/fluss/cs/remote-data:/tmp/remote-data
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:9123/health || exit 1"]
       interval: 15s
       timeout: 10s
-      retries: 5
+      retries: 5  
     command: ["bin/coordinator-server.sh", "start-foreground"]
 
   # Fluss Tablet Server 1
   tablet-server-1:
-    image: apache/fluss:0.8.0-incubating
+    image: georgelza/fluss_0.8.0-incubating:1.0.1
     hostname: tablet-server-1
     container_name: tablet-server-1
     depends_on:
@@ -182,31 +222,35 @@ services:
     environment:
       - |
         FLUSS_PROPERTIES=
-          zookeeper.address                             : zookeeper:2181
           bind.listeners                                : INTERNAL://tablet-server-1:9124, CLIENT://tablet-server-1:9123
           advertised.listeners                          : INTERNAL://tablet-server-1:9124, CLIENT://tablet-server-1:9123
           internal.listener.name                        : INTERNAL
           tablet-server.id                              : 1
+          zookeeper.address                             : zookeeper:2181
           coordinator.host                              : coordinator-server
           coordinator.port                              : 9123
           log.segment.file-size                         : 10MB
           kv.snapshot.interval                          : 0s
 
-          data.dir                                      : /fluss/local-data
-          remote.data.dir                               : /fluss/remote-data
-          
-          # Lakehouse store and catalog both on FS
-          datalake.enabled                              : true
-          datalake.format                               : paimon
-          datalake.paimon.warehouse                     : /paimon
+          data.dir                                      : /tmp/local-data
+          remote.data.dir                               : /tmp/remote-data
 
-          # FS Based Catalogs
-          datalake.paimon.metastore                     : filesystem
+          # Lakehouse store on FS and catalog in JDBC
+          datalake.enabled                              : true
+          datalake.format                               : iceberg
+          datalake.iceberg.warehouse                    : s3a://${MINIO_BUCKET}/iceberg
+          datalake.iceberg.table-default.file.format    : parquet
+
+          # JDBC Catalog
+          datalake.iceberg.catalog-impl                 : org.apache.fluss.lake.iceberg.shaded.org.apache.iceberg.jdbc.JdbcCatalog
+          datalake.iceberg.uri                          : jdbc:postgresql://postgrescat:5432/catalogs?currentSchema=iceberg_jdbc
+          datalake.iceberg.jdbc.user                    : dbadmin
+          datalake.iceberg.jdbc.password                : dbpassword
+          datalake.iceberg.jdbc.driver                  : org.postgresql.Driver
 
     volumes:
-      - ./data/fluss/ts1/local-data:/fluss/local-data
-      - ./data/fluss/ts1/remote-data:/fluss/remote-data
-      - ./data/fluss/paimon:/paimon
+      - ./data/fluss/ts1/local-data:/tmp/local-data
+      - ./data/fluss/ts1/remote-data:/tmp/remote-data
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:9124/health || exit 1"]
       interval: 15s
@@ -216,7 +260,7 @@ services:
 
   # Fluss Tablet Server 2
   tablet-server-2:
-    image: apache/fluss:0.8.0-incubating
+    image: georgelza/fluss_0.8.0-incubating:1.0.1
     hostname: tablet-server-2
     container_name: tablet-server-2
     depends_on:
@@ -226,31 +270,35 @@ services:
     environment:
       - |
         FLUSS_PROPERTIES=
-          zookeeper.address                             : zookeeper:2181
           bind.listeners                                : INTERNAL://tablet-server-2:9124, CLIENT://tablet-server-2:9123
           advertised.listeners                          : INTERNAL://tablet-server-2:9124, CLIENT://tablet-server-2:9123
           internal.listener.name                        : INTERNAL
           tablet-server.id                              : 2
+          zookeeper.address                             : zookeeper:2181
           coordinator.host                              : coordinator-server
           coordinator.port                              : 9123
           log.segment.file-size                         : 10MB
           kv.snapshot.interval                          : 0s
 
-          data.dir                                      : /fluss/local-data
-          remote.data.dir                               : /fluss/remote-data
-          
-          # Lakehouse store and catalog both on FS
-          datalake.enabled                              : true
-          datalake.format                               : paimon
-          datalake.paimon.warehouse                     : /paimon
+          data.dir                                      : /tmp/local-data
+          remote.data.dir                               : /tmp/remote-data
 
-          # FS Based Catalogs
-          datalake.paimon.metastore                     : filesystem
+          # Lakehouse store on FS and catalog in JDBC
+          datalake.enabled                              : true
+          datalake.format                               : iceberg
+          datalake.iceberg.warehouse                    : s3a://${MINIO_BUCKET}/iceberg
+          datalake.iceberg.table-default.file.format    : parquet
+
+          # JDBC Catalog
+          datalake.iceberg.catalog-impl                 : org.apache.fluss.lake.iceberg.shaded.org.apache.iceberg.jdbc.JdbcCatalog
+          datalake.iceberg.uri                          : jdbc:postgresql://postgrescat:5432/catalogs?currentSchema=iceberg_jdbc
+          datalake.iceberg.jdbc.user                    : dbadmin
+          datalake.iceberg.jdbc.password                : dbpassword
+          datalake.iceberg.jdbc.driver                  : org.postgresql.Driver
 
     volumes:
-      - ./data/fluss/ts2/local-data:/fluss/local-data
-      - ./data/fluss/ts2/remote-data:/fluss/remote-data
-      - ./data/fluss/paimon:/paimon
+      - ./data/fluss/ts2/local-data:/tmp/local-data
+      - ./data/fluss/ts2/remote-data:/tmp/remote-data
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:9124/health || exit 1"]
       interval: 15s
@@ -260,7 +308,7 @@ services:
 
   # Fluss Tablet Server 3
   tablet-server-3:
-    image: apache/fluss:0.8.0-incubating
+    image: georgelza/fluss_0.8.0-incubating:1.0.1
     hostname: tablet-server-3
     container_name: tablet-server-3
     depends_on:
@@ -270,99 +318,35 @@ services:
     environment:
       - |
         FLUSS_PROPERTIES=
-          zookeeper.address                             : zookeeper:2181
           bind.listeners                                : INTERNAL://tablet-server-3:9124, CLIENT://tablet-server-3:9123
           advertised.listeners                          : INTERNAL://tablet-server-3:9124, CLIENT://tablet-server-3:9123
           internal.listener.name                        : INTERNAL
-          tablet-server.id                              : 3
+          tablet-server.id                              : 3          
+          zookeeper.address                             : zookeeper:2181
           coordinator.host                              : coordinator-server
           coordinator.port                              : 9123
           log.segment.file-size                         : 10MB
           kv.snapshot.interval                          : 0s
 
-          data.dir                                      : /fluss/local-data
-          remote.data.dir                               : /fluss/remote-data
-          # or
-          # remote.data.dir                             : s3://warehouse/paimon
+          data.dir                                      : /tmp/local-data
+          remote.data.dir                               : /tmp/remote-data
 
-          # Lakehouse store and catalog both on FS
+          # Lakehouse store on FS and catalog in JDBC
           datalake.enabled                              : true
-          datalake.format                               : paimon
-          datalake.paimon.warehouse                     : /paimon
+          datalake.format                               : iceberg
+          datalake.iceberg.warehouse                    : s3a://${MINIO_BUCKET}/iceberg
+          datalake.iceberg.table-default.file.format    : parquet
 
-          # FS Based Catalogs
-          datalake.paimon.metastore                     : filesystem
-
-          # JDBC Catalog, storage on FS
-          # datalake.paimon.type                        : paimon
-          # datalake.paimon.metastore                   : jdbc          
-          # datalake.paimon.catalog-key                 : jdbc
-          # datalake.paimon.uri                         : jdbc:postgresql://postgrescdc:5432/catalogs?currentSchema=fluss
-          # datalake.paimon.jdbc.user                   : dbadmin
-          # datalake.paimon.jdbc.password               : dbpassword
-          # datalake.paimon.jdbc.driver                 : org.postgresql.Driver          
-          # datalake.paimon.table-default.file.format   : parquet
-
-
-          # Paimon
-          # datalake.format                             : paimon
-          # datalake.paimon.type                        : paimon
-
-          # FS Storage
-          # datalake.paimon.metastore                   : filesystem
-
-          # S3 Storage
-          # datalake.paimon.warehouse                   : s3://warehouse/paimon
-          # datalake.paimon.s3.endpoint                 : http://minio:9000
-          # datalake.paimon.s3.access-key               : mnadmin
-          # datalake.paimon.s3.secret-key               : mnpassword
-          # datalake.paimon.s3.region                   : af-south-1
-          # datalake.paimon.s3.path.style.access        : true
-          # datalake.paimon.table-default.file.format   : parquet
-
-
-
-          # Iceberg
-          # datalake.format                             : iceberg
-          # datalake.iceberg.type                       : iceberg
-
-          # FS Storage
-          # datalake.iceberg.metastore                  : filesystem
-          # datalake.iceberg.metastore                  : /iceberg
-
-          # S3 Storage
-          # datalake.iceberg.warehouse                  : s3://warehouse/iceberg
-          # datalake.iceberg.s3.endpoint                : http://minio:9000
-          # datalake.iceberg.s3.access-key              : mnadmin
-          # datalake.iceberg.s3.secret-key              : mnpassword
-          # datalake.iceberg.s3.region                  : af-south-1
-          # datalake.iceberg.s3.path.style.access       : true
-          # datalake.iceberg.table-default.file.format  : parquet
-
-
-
-          # Lance
-          # datalake.format                             : lance
-          # datalake.lance.type                         : lance
-          
-          # FS Storage
-          # datalake.lance.metastore                    : filesystem
-          # datalake.lance.metastore                    : /lance
-
-          # S3 Storage
-          # datalake.lance.warehouse                    : s3://warehouse/iceberg
-          # datalake.lance.s3.endpoint                  : http://minio:9000
-          # datalake.lance.s3.access-key                : mnadmin
-          # datalake.lance.s3.secret-key                : mnpassword
-          # datalake.lance.s3.region                    : af-south-1
-          # datalake.lance.s3.path.style.access         : true
-          # datalake.lance.table-default.file.format    : parquet
-
+          # JDBC Catalog
+          datalake.iceberg.catalog-impl                 : org.apache.fluss.lake.iceberg.shaded.org.apache.iceberg.jdbc.JdbcCatalog
+          datalake.iceberg.uri                          : jdbc:postgresql://postgrescat:5432/catalogs?currentSchema=iceberg_jdbc
+          datalake.iceberg.jdbc.user                    : dbadmin
+          datalake.iceberg.jdbc.password                : dbpassword
+          datalake.iceberg.jdbc.driver                  : org.postgresql.Driver
 
     volumes:
-      - ./data/fluss/ts3/local-data:/fluss/local-data
-      - ./data/fluss/ts3/remote-data:/fluss/remote-data
-      - ./data/fluss/paimon:/paimon
+      - ./data/fluss/ts3/local-data:/tmp/local-data
+      - ./data/fluss/ts3/remote-data:/tmp/remote-data
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:9124/health || exit 1"]
       interval: 15s
@@ -382,16 +366,14 @@ services:
       ZOO_SERVERS: server.1=zookeeper:2888:3888;2181
     volumes:
       - ./data/zk/data:/data
-      - ./data/zk/datalogs:/datalog
+      - ./data/zk/datalog:/datalog
     healthcheck:
       test: ["CMD-SHELL", "echo ruok | nc localhost 2181 | grep imok"]
       interval: 10s
       timeout: 5s
       retries: 5
 
-  ################################################################################
-  # MinIO Object Storage - S3 Compatible Storage
-  ################################################################################  
+  # MinIO Object Storage - S3 Compatible Storage  
   minio:
     image: quay.io/minio/minio:RELEASE.2024-12-18T13-15-44Z
     hostname: minio
@@ -411,7 +393,7 @@ services:
       - MINIO_ENDPOINT=${MINIO_ENDPOINT}
       - MINIO_BUCKET=${MINIO_BUCKET}
     volumes:
-      - minio_data:/data    
+      - ./data/minio:/data    
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
       interval: 30s
@@ -445,112 +427,17 @@ services:
 
       mc rm -r --force ${MINIO_ALIAS}/${MINIO_BUCKET};  
 
-      mc mb ${MINIO_ALIAS}/${MINIO_BUCKET}/paimon --ignore-existing;
+      mc mb minio/warehouse/iceberg --ignore-existing;
 
-      mc policy set public ${MINIO_ALIAS}/${MINIO_BUCKET}/paimon;
+      mc policy set public minio/warehouse/iceberg;
 
-      mc anonymous set public ${MINIO_ALIAS}/${MINIO_BUCKET}/paimon;
+      mc anonymous set public minio/warehouse/iceberg;
 
-      mc ls ${MINIO_ALIAS};
+      mc ls minio;
 
-      echo "MinIO bucket '${MINIO_ALIAS}/${MINIO_BUCKET}' created successfully";
+      echo "MinIO bucket 'minio/warehouse' created successfully";
       tail -f /dev/null
       "
-
-
-################################################################################
-# The below volume based approach with driver_opts gives you more control
-# but requires the directories to exist before starting Docker Compose.
-# implies precreating the directory using mkdir in say the Makefile
-
-volumes:
-  # The most common, standard used at the top here, less used, more project specific lower dow
-  # or defined inside the service to make it more self contained.
-
-  # Pre existing
-  flink_flows:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./creFlinkFlows
-  flink_pyflink:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./pyflink  
-
-  pg_cdc_init:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./sql/${POSTGRES_CDC_HOST}
-  pg_cat_init:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./sql/${POSTGRES_CAT_HOST}
-
-  # Create and Drop per docker compose up
-  pg_cdc_data:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./data/${POSTGRES_CDC_HOST}
-  pg_cat_data:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./data/${POSTGRES_CAT_HOST}
-      
-  # Flink
-  flink_logs:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./data/flink/logs
-  flink_checkpoints:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./data/flink/checkpoints
-  flink_rocksdb:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./data/flink/rocksdb
-
-  # Fluss
-
-  # Zookeeper, as part of Fluss
-  zk_data:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./data/zk/data
-  zk_datalogs:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./data/zk/datalogs
-
-  # MinIO / S3
-  minio_data:
-    driver: local
-    driver_opts:
-      type: none
-      o: bind
-      device: ./data/minio
 
 ################################################################################
 # Without a network explicitly defined, you hit this Hive/Thrift error
